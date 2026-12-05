@@ -23,7 +23,7 @@ router.post("/", requireAuth, restrictTo("ORGANIZER") ,async(req, res)=>{
     return res.status(400).json({success:false, message:"Price must be a valid non negative number"})
    }
 
-    const parsedSeats = totalSeats ? Number(totalSeats) : 100;
+   const parsedSeats = totalSeats !== undefined ? Number(totalSeats) : 100;
     if (isNaN(parsedSeats) || parsedSeats <= 0) {
       return res.status(400).json({ success: false, message: "Total seats must be a positive number" });
     }
@@ -42,8 +42,7 @@ await redis.set(seatKey, parseInt(newEvent.availSeats, 10));
 console.log(`[REDIS INVENTORY INITIALIZED] ${seatKey} = ${newEvent.availSeats}`);
 
     // 3. Invalidate public listing cache
-    await redis.del("all_events");
-   console.log("[REDIS CACHE INVALIDATED] cleared 'all_events' key")
+await redis.del("all_events").catch((err) => console.warn("[REDIS DEL WARN]", err.message));
 
 
     return res.status(201).json({success:true, message:"Event created successfully", data:newEvent})
@@ -53,42 +52,62 @@ console.log(`[REDIS INVENTORY INITIALIZED] ${seatKey} = ${newEvent.availSeats}`)
 })
 
 
-// 2. Get All Events (Cache-Aside Pattern)
+// Deduplicates concurrent cache misses in this Node process (prevents Cache Stampede)
+let inflightEventsFetch = null;
+
 router.get("/", requireAuth, async (req, res) => {
+  const CACHE_KEY = "all_events";
+  let serializedEvents = null;
+  let source = "database";
+
+  // 1. Fail-open Redis read: a Redis network blip falls back to MySQL instead of returning 500
   try {
-    const CACHE_KEY = "all_events";
-
-    // 1. Check if cached data exists in Redis
-    const cachedEvents = await redis.get(CACHE_KEY);
-
-    if (cachedEvents) {
-      console.log("[REDIS CACHE HIT] returning events from redis cache");
-      return res.status(200).json({
-        success: true,
-        source: "cache",
-        data: JSON.parse(cachedEvents), // Parse string back into JSON array
-      });
+    serializedEvents = await redis.get(CACHE_KEY);
+    if (serializedEvents) {
+      source = "cache";
     }
+  } catch (redisErr) {
+    console.warn("[REDIS READ BYPASS]", redisErr.message);
+  }
 
-    // 2. Cache miss: Fetch from MySQL via Prisma
-    console.log("[CACHE MISS] fetching events from MySQL database");
-    const events = await prisma.event.findMany({
-      include: {
-        organizer: {
-          select: { name: true, email: true },
-        },
-      },
-    });
-    
+  try {
+    // 2. Cache miss with Single-Flight coalescing: concurrent misses share 1 DB query
+    if (!serializedEvents) {
+      if (!inflightEventsFetch) {
+        inflightEventsFetch = (async () => {
+          console.log("[CACHE MISS] fetching events from MySQL database");
+          const events = await prisma.event.findMany({
+            orderBy: { createdAt: "desc" },
+            include: {
+              organizer: {
+                select: { name: true, email: true },
+              },
+            },
+          });
 
-    // 3. Store in Redis as a JSON string with 60-second expiration
-    await redis.set(CACHE_KEY, JSON.stringify(events), "EX", 60);
+          const payload = JSON.stringify(events);
+
+          // 3. TTL Jitter (60-74s) prevents synchronized key expiration
+          const jitter = Math.floor(Math.random() * 15);
+          try {
+            await redis.set(CACHE_KEY, payload, "EX", 60 + jitter);
+          } catch (redisWriteErr) {
+            console.warn("[REDIS WRITE BYPASS]", redisWriteErr.message);
+          }
+
+          return payload;
+        })().finally(() => {
+          inflightEventsFetch = null;
+        });
+      }
+
+      serializedEvents = await inflightEventsFetch;
+    }
 
     return res.status(200).json({
       success: true,
-      message: "events returned successfully",
-      source: "database",
-      data: events,
+      source,
+      data: JSON.parse(serializedEvents),
     });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -194,7 +213,7 @@ router.patch("/:id", requireAuth, restrictTo("ORGANIZER"), async (req, res) => {
 }
 
     // 3. Invalidate listing cache
-    await redis.del("all_events");
+await redis.del("all_events").catch((err) => console.warn("[REDIS DEL WARN]", err.message));
 
     // 4. Offload email broadcast to BullMQ
     await emailQueue.add("event-update", {

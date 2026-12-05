@@ -28,7 +28,7 @@ router.post("/register", async(req, res)=>{
 
         if(err.code==="P2002"){
             return res.status(409).json({success:false, message:"A account with this email already exists"})
-        }
+        }//gather the rest into 
   return res.status(500).json({success:false, error:err.message})
     }
 })

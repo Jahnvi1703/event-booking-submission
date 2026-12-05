@@ -2,6 +2,7 @@ import express from "express";
 import { redisConnection } from "../lib/redis.js";
 import { ticketQueue } from "../lib/bullQueue.js";
 import { requireAuth, restrictTo } from "../middlewares/auth.js";
+import { idempotencyGuard } from "../middlewares/idempotency.js";
 import { soldOutEvents } from "../lib/l1Cache.js";
 
 const router = express.Router();
@@ -9,14 +10,14 @@ const router = express.Router();
 // Set PROFILE_STEPS=true in .env when measuring hop latencies; keep false during 5k k6 runs
 const PROFILE_STEPS = process.env.PROFILE_STEPS === "true";
 
-router.post("/", requireAuth, restrictTo("CUSTOMER"), async (req, res) => {
+router.post("/", requireAuth, restrictTo("CUSTOMER"), idempotencyGuard, async (req, res) => {
   const tStart = PROFILE_STEPS ? performance.now() : 0;
 
   try {
     const { eventId } = req.body;
     const parsedEvnId = Number(eventId);
 
-    if (!parsedEvnId || isNaN(parsedEvnId)) {
+    if (!parsedEvnId || isNaN(parsedEvnId)){
       return res.status(400).json({ success: false, message: "Invalid event ID format" });
     }
 
@@ -39,7 +40,7 @@ router.post("/", requireAuth, restrictTo("CUSTOMER"), async (req, res) => {
     const result = await redisConnection.reserveTicket(seatKey);
     const redisMs = PROFILE_STEPS ? (performance.now() - tRedis).toFixed(2) : 0;
 
-    if (result === -2) {
+    if (result === -2){
       return res.status(500).json({
         success: false,
         message: "Event inventory not initialized in memory",
@@ -65,6 +66,7 @@ router.post("/", requireAuth, restrictTo("CUSTOMER"), async (req, res) => {
       eventId: parsedEvnId,
       customerId: req.user.id,
       userEmail: req.user.email,
+      idempotencyKey: req.headers["idempotency-key"] || null,
     });
     const queueMs = PROFILE_STEPS ? (performance.now() - tQueue).toFixed(2) : 0;
 
